@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -45,26 +48,30 @@ type Tag struct {
 	AccelerationTotal *float64 `json:"acceleration_total,omitempty"`
 	AirQualityIndex   *float64 `json:"air_quality_index,omitempty"`
 	// Additional fields added
-	AccelerationX             *float64 `json:"acceleration_x,omitempty"`
-	AccelerationY             *float64 `json:"acceleration_y,omitempty"`
-	AccelerationZ             *float64 `json:"acceleration_z,omitempty"`
-	CalibrationInProgress     *bool    `json:"calibration_in_progress,omitempty"`
-	ButtonPressedOnBoot       *bool    `json:"button_pressed_on_boot,omitempty"`
-	RtcOnBoot                 *bool    `json:"rtc_on_boot,omitempty"`
-	AbsoluteHumidity          *float64 `json:"absolute_humidity,omitempty"`
-	DewPoint                  *float64 `json:"dew_point,omitempty"`
+	AccelerationX            *float64 `json:"acceleration_x,omitempty"`
+	AccelerationY            *float64 `json:"acceleration_y,omitempty"`
+	AccelerationZ            *float64 `json:"acceleration_z,omitempty"`
+	CalibrationInProgress    *bool    `json:"calibration_in_progress,omitempty"`
+	ButtonPressedOnBoot      *bool    `json:"button_pressed_on_boot,omitempty"`
+	RtcOnBoot                *bool    `json:"rtc_on_boot,omitempty"`
+	AbsoluteHumidity         *float64 `json:"absolute_humidity,omitempty"`
+	DewPoint                 *float64 `json:"dew_point,omitempty"`
 	EquilibriumVaporPressure *float64 `json:"equilibrium_vapor_pressure,omitempty"`
-	AirDensity                *float64 `json:"air_density,omitempty"`
-	AccelerationAngleFromX    *float64 `json:"acceleration_angle_from_x,omitempty"`
-	AccelerationAngleFromY    *float64 `json:"acceleration_angle_from_y,omitempty"`
-	AccelerationAngleFromZ    *float64 `json:"acceleration_angle_from_z,omitempty"`
-	LastSeen                  int64    `json:"last_seen"` // Unix timestamp in ms
+	AirDensity               *float64 `json:"air_density,omitempty"`
+	AccelerationAngleFromX   *float64 `json:"acceleration_angle_from_x,omitempty"`
+	AccelerationAngleFromY   *float64 `json:"acceleration_angle_from_y,omitempty"`
+	AccelerationAngleFromZ   *float64 `json:"acceleration_angle_from_z,omitempty"`
+	LastSeen                 int64    `json:"last_seen"` // Unix timestamp in ms
 }
 
 var (
-	recentTags       = make(map[string]Tag)
-	tagsLock         sync.RWMutex
+	recentTags = make(map[string]Tag)
+	tagsLock   sync.RWMutex
+
 	configFile       = "config.yml" // Default, can be overridden
+	configLock       sync.Mutex     // Serializes read-modify-write cycles on the config file
+	bootConfig       config.Config  // What the running process was started with
+	startedAt        = time.Now()
 	onConfigChangeFn func(config.Config)
 )
 
@@ -124,6 +131,7 @@ func UpdateTag(m parser.Measurement) {
 
 	tags.LastSeen = time.Now().UnixMilli()
 	recentTags[m.Mac] = tags
+	recordHistory(tags)
 }
 
 func Start(conf config.Config, confFile string, onConfigChange func(config.Config)) {
@@ -131,6 +139,7 @@ func Start(conf config.Config, confFile string, onConfigChange func(config.Confi
 		configFile = confFile
 	}
 	onConfigChangeFn = onConfigChange
+	bootConfig = conf
 
 	mux := http.NewServeMux()
 
@@ -138,7 +147,9 @@ func Start(conf config.Config, confFile string, onConfigChange func(config.Confi
 	mux.HandleFunc("/api/config", handleConfig)
 	mux.HandleFunc("/api/tags", handleTags)
 	mux.HandleFunc("/api/tags/enable", handleTagEnable)
+	mux.HandleFunc("/api/tags/filter", handleTagFilter)
 	mux.HandleFunc("/api/tags/name", handleTagName)
+	mux.HandleFunc("/api/history", handleHistory)
 	mux.HandleFunc("/api/version", handleVersion)
 	mux.HandleFunc("/api/restart", handleRestart)
 	mux.HandleFunc("/api/status", handleStatus)
@@ -165,216 +176,281 @@ func Start(conf config.Config, confFile string, onConfigChange func(config.Confi
 	}()
 }
 
-func handleConfig(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
-		// Read config file directly to return exactly what's on disk (including comments if we parse loosely, but here we just re-read)
-		// Actually, standard json marshal of the struct is safer for the UI contract.
-		// We'll read the file, unmarshal, and return JSON.
-		data, err := os.ReadFile(configFile)
-		if err != nil {
-			http.Error(w, "Failed to read config", http.StatusInternalServerError)
-			return
-		}
-		// Convert YAML to JSON for the frontend
-		var c config.Config
-		if err := yaml.Unmarshal(data, &c); err != nil {
-			http.Error(w, "Failed to parse config", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(c)
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.WithError(err).Debug("Failed to write response")
+	}
+}
 
-	} else if r.Method == http.MethodPost {
+func allowMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method != method {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return false
+	}
+	return true
+}
+
+func readConfig() (config.Config, error) {
+	return config.ReadConfig(configFile, false)
+}
+
+func writeConfig(c config.Config) error {
+	data, err := yaml.Marshal(c)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(configFile, data, 0644)
+}
+
+// modifyConfig applies fn to the config on disk, saves it and takes the new
+// tag names and tag filter into use.
+func modifyConfig(fn func(*config.Config)) (config.Config, error) {
+	configLock.Lock()
+	defer configLock.Unlock()
+
+	c, err := readConfig()
+	if err != nil {
+		return c, fmt.Errorf("failed to read config: %w", err)
+	}
+	fn(&c)
+	if err := writeConfig(c); err != nil {
+		return c, fmt.Errorf("failed to write config: %w", err)
+	}
+	ApplyTagConfig(c)
+	return c, nil
+}
+
+func handleConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		configLock.Lock()
+		c, err := readConfig()
+		configLock.Unlock()
+		if err != nil {
+			http.Error(w, "Failed to read config: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, c)
+
+	case http.MethodPost:
 		var newConfig config.Config
 		if err := json.NewDecoder(r.Body).Decode(&newConfig); err != nil {
-			log.WithError(err).Error("Failed to decode config JSON")
 			http.Error(w, "Invalid JSON: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-
-		// Save back to YAML
-		data, err := yaml.Marshal(newConfig)
-		if err != nil {
-			http.Error(w, "Failed to marshal config", http.StatusInternalServerError)
+		if err := newConfig.Validate(); err != nil {
+			http.Error(w, "Invalid config: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 
-		if err := os.WriteFile(configFile, data, 0644); err != nil {
-			http.Error(w, "Failed to write config file", http.StatusInternalServerError)
+		configLock.Lock()
+		defer configLock.Unlock()
+		if err := writeConfig(newConfig); err != nil {
+			http.Error(w, "Failed to write config: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-
+		ApplyTagConfig(newConfig)
 		if onConfigChangeFn != nil {
 			onConfigChangeFn(newConfig)
 		}
-
 		w.WriteHeader(http.StatusOK)
-	} else {
+
+	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
 func handleTags(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
+	switch r.Method {
+	case http.MethodGet:
 		tagsLock.RLock()
-		defer tagsLock.RUnlock()
-
 		list := make([]Tag, 0, len(recentTags))
 		for _, t := range recentTags {
 			list = append(list, t)
 		}
+		tagsLock.RUnlock()
+		writeJSON(w, list)
 
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(list)
-	} else if r.Method == http.MethodDelete {
-		mac := r.URL.Query().Get("mac")
+	case http.MethodDelete:
+		mac := strings.ToUpper(r.URL.Query().Get("mac"))
 		if mac == "" {
 			http.Error(w, "Missing mac parameter", http.StatusBadRequest)
 			return
 		}
-		mac = strings.ToUpper(mac)
-
-		// 1. Remove from in-memory recent tags
+		_, err := modifyConfig(func(c *config.Config) {
+			// Pin the mode first: removing the last selected tag must not
+			// silently turn into forwarding everything.
+			if !c.ForwardsAllTags() {
+				c.TagFilter = config.TagFilterSelected
+			}
+			for name := range c.TagNames {
+				if strings.EqualFold(name, mac) {
+					delete(c.TagNames, name)
+				}
+			}
+			c.EnabledTags = without(c.EnabledTags, mac)
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		tagsLock.Lock()
 		delete(recentTags, mac)
 		tagsLock.Unlock()
+		deleteHistory(mac)
+		writeJSON(w, map[string]any{"success": true})
 
-		// 2. Read config file
-		data, err := os.ReadFile(configFile)
-		if err == nil {
-			var c config.Config
-			if err := yaml.Unmarshal(data, &c); err == nil {
-				configChanged := false
-
-				// Remove from TagNames
-				if c.TagNames != nil {
-					if _, exists := c.TagNames[mac]; exists {
-						delete(c.TagNames, mac)
-						configChanged = true
-					}
-				}
-
-				// Remove from EnabledTags
-				if len(c.EnabledTags) > 0 {
-					newList := make([]string, 0, len(c.EnabledTags))
-					for _, m := range c.EnabledTags {
-						if !strings.EqualFold(m, mac) {
-							newList = append(newList, m)
-						} else {
-							configChanged = true
-						}
-					}
-					c.EnabledTags = newList
-				}
-
-				// Save back to file and update in-memory enabled tags if changed
-				if configChanged {
-					newData, err := yaml.Marshal(c)
-					if err == nil {
-						if err := os.WriteFile(configFile, newData, 0644); err == nil {
-							UpdateEnabledTags(c.EnabledTags)
-							// Notify if onConfigChangeFn is set
-							if onConfigChangeFn != nil {
-								onConfigChangeFn(c)
-							}
-						}
-					}
-				}
-			}
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
-	} else {
+	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
+func without(macs []string, mac string) []string {
+	result := make([]string, 0, len(macs))
+	for _, m := range macs {
+		if !strings.EqualFold(m, mac) {
+			result = append(result, m)
+		}
+	}
+	return result
+}
+
+// knownTags lists every tag that has been heard since startup or has a name.
+func knownTags(c config.Config) []string {
+	seen := make(map[string]bool)
+	tagsLock.RLock()
+	for mac := range recentTags {
+		seen[strings.ToUpper(mac)] = true
+	}
+	tagsLock.RUnlock()
+	for mac := range c.TagNames {
+		seen[strings.ToUpper(mac)] = true
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
 func handleTagEnable(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !allowMethod(w, r, http.MethodPost) {
 		return
 	}
-
 	var req struct {
 		Mac     string `json:"mac"`
 		Enabled bool   `json:"enabled"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Mac == "" {
+		http.Error(w, "Invalid request", http.StatusBadRequest)
 		return
 	}
-
 	req.Mac = strings.ToUpper(req.Mac)
 
-	// Read current config
-	data, err := os.ReadFile(configFile)
-	if err != nil {
-		http.Error(w, "Failed to read config", http.StatusInternalServerError)
-		return
-	}
-	var c config.Config
-	if err := yaml.Unmarshal(data, &c); err != nil {
-		http.Error(w, "Failed to parse config", http.StatusInternalServerError)
-		return
-	}
-
-	// Update enabled tags
-	if req.Enabled {
-		// Add to list if not present
-		found := false
-		for _, mac := range c.EnabledTags {
-			if strings.EqualFold(mac, req.Mac) {
-				found = true
-				break
+	c, err := modifyConfig(func(c *config.Config) {
+		if c.ForwardsAllTags() {
+			if req.Enabled {
+				return // Already forwarded
 			}
+			// Turning one tag off keeps the others on
+			c.EnabledTags = knownTags(*c)
 		}
-		if !found {
+		c.TagFilter = config.TagFilterSelected
+		c.EnabledTags = without(c.EnabledTags, req.Mac)
+		if req.Enabled {
 			c.EnabledTags = append(c.EnabledTags, req.Mac)
 		}
-	} else {
-		// Remove from list
-		newList := make([]string, 0, len(c.EnabledTags))
-		for _, mac := range c.EnabledTags {
-			if !strings.EqualFold(mac, req.Mac) {
-				newList = append(newList, mac)
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeTagFilter(w, c)
+}
+
+func handleTagFilter(w http.ResponseWriter, r *http.Request) {
+	if !allowMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
+		(req.Mode != config.TagFilterAll && req.Mode != config.TagFilterSelected) {
+		http.Error(w, "mode must be \"all\" or \"selected\"", http.StatusBadRequest)
+		return
+	}
+	c, err := modifyConfig(func(c *config.Config) {
+		// Start from everything selected, so that switching alone stops nothing
+		if req.Mode == config.TagFilterSelected && c.ForwardsAllTags() {
+			c.EnabledTags = knownTags(*c)
+		}
+		c.TagFilter = req.Mode
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeTagFilter(w, c)
+}
+
+func writeTagFilter(w http.ResponseWriter, c config.Config) {
+	mode := config.TagFilterSelected
+	if c.ForwardsAllTags() {
+		mode = config.TagFilterAll
+	}
+	enabled := c.EnabledTags
+	if enabled == nil {
+		enabled = []string{}
+	}
+	writeJSON(w, map[string]any{
+		"success":      true,
+		"tag_filter":   mode,
+		"enabled_tags": enabled,
+	})
+}
+
+func handleTagName(w http.ResponseWriter, r *http.Request) {
+	if !allowMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req struct {
+		Mac  string `json:"mac"`
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Mac == "" {
+		http.Error(w, "Invalid request", http.StatusBadRequest)
+		return
+	}
+	req.Mac = strings.ToUpper(req.Mac)
+	req.Name = strings.TrimSpace(req.Name)
+
+	c, err := modifyConfig(func(c *config.Config) {
+		if c.TagNames == nil {
+			c.TagNames = make(map[string]string)
+		}
+		for mac := range c.TagNames {
+			if strings.EqualFold(mac, req.Mac) {
+				delete(c.TagNames, mac)
 			}
 		}
-		c.EnabledTags = newList
-	}
-
-	// Save back
-	newData, err := yaml.Marshal(c)
+		if req.Name != "" {
+			c.TagNames[req.Mac] = req.Name
+		}
+	})
 	if err != nil {
-		http.Error(w, "Failed to marshal config", http.StatusInternalServerError)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if err := os.WriteFile(configFile, newData, 0644); err != nil {
-		http.Error(w, "Failed to write config", http.StatusInternalServerError)
-		return
-	}
-
-	// Update in-memory state for immediate effect (no restart required)
-	UpdateEnabledTags(c.EnabledTags)
-
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success":      true,
-		"enabled_tags": c.EnabledTags,
+	writeJSON(w, map[string]any{
+		"success":   true,
+		"tag_names": c.TagNames,
 	})
 }
 
 func handleRestart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !allowMethod(w, r, http.MethodPost) {
 		return
 	}
-
 	log.Info("Restart requested via API")
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]bool{"restarting": true})
+	writeJSON(w, map[string]bool{"restarting": true})
 
 	// Exit gracefully after response is sent
 	go func() {
@@ -384,87 +460,39 @@ func handleRestart(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
-func handleTagName(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+func handleVersion(w http.ResponseWriter, r *http.Request) {
+	if !allowMethod(w, r, http.MethodGet) {
 		return
 	}
-
-	var req struct {
-		Mac  string `json:"mac"`
-		Name string `json:"name"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid JSON", http.StatusBadRequest)
-		return
-	}
-
-	req.Mac = strings.ToUpper(req.Mac)
-
-	// Read current config
-	data, err := os.ReadFile(configFile)
-	if err != nil {
-		http.Error(w, "Failed to read config", http.StatusInternalServerError)
-		return
-	}
-	var c config.Config
-	if err := yaml.Unmarshal(data, &c); err != nil {
-		http.Error(w, "Failed to parse config", http.StatusInternalServerError)
-		return
-	}
-
-	// Update tag names
-	if c.TagNames == nil {
-		c.TagNames = make(map[string]string)
-	}
-
-	if req.Name == "" {
-		delete(c.TagNames, req.Mac)
-	} else {
-		c.TagNames[req.Mac] = req.Name
-	}
-
-	// Save back
-	newData, err := yaml.Marshal(c)
-	if err != nil {
-		http.Error(w, "Failed to marshal config", http.StatusInternalServerError)
-		return
-	}
-	if err := os.WriteFile(configFile, newData, 0644); err != nil {
-		http.Error(w, "Failed to write config", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success":   true,
-		"tag_names": c.TagNames,
-	})
+	writeJSON(w, map[string]string{"version": version.Version})
 }
 
-func handleVersion(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
+// needsRestart tells whether c changes something that is only read at startup.
+func needsRestart(c config.Config) bool {
+	port := func(c config.Config) int {
+		if c.HTTPListener == nil || c.HTTPListener.Port == 0 {
+			return 8080
+		}
+		return c.HTTPListener.Port
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
-		"version": version.Version,
-	})
+	return c.HciIndex != bootConfig.HciIndex ||
+		c.AllAdvertisements != bootConfig.AllAdvertisements ||
+		c.UseMock != bootConfig.UseMock ||
+		port(c) != port(bootConfig) ||
+		!reflect.DeepEqual(c.Logging, bootConfig.Logging)
 }
 
 func handleStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	if !allowMethod(w, r, http.MethodGet) {
 		return
 	}
+	configLock.Lock()
+	c, err := readConfig()
+	configLock.Unlock()
 
-	statuses := data_sinks.GetBufferStatuses()
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"sinks": statuses,
+	writeJSON(w, map[string]any{
+		"sinks":            data_sinks.GetBufferStatuses(),
+		"started_at":       startedAt.UnixMilli(),
+		"restart_required": err == nil && needsRestart(c),
 	})
 }

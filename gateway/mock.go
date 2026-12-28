@@ -39,6 +39,7 @@ type MockTag struct {
 	Pressure    int
 	Voltage     int
 	Sequence    uint16
+	Movements   uint8
 	Format      int
 }
 
@@ -72,22 +73,20 @@ func (t *MockTag) Generate() []byte {
 }
 
 func (t *MockTag) GenerateFormat6() []byte {
-	buf := make([]byte, 26) // Format 6 is shorter in reality but we use the same size for simplicity in mock
+	buf := make([]byte, 22)
 	buf[0] = 0x99
 	buf[1] = 0x04
 	buf[2] = 0x06 // Format 6
 
-	// Mock values for Format 6 (Ruuvi Air)
-	temp := int16(t.Temperature / 0.005)
-	binary.BigEndian.PutUint16(buf[3:], uint16(temp))
-
-	hum := uint16(t.Humidity / 0.0025)
-	binary.BigEndian.PutUint16(buf[5:], hum)
-
-	// Additional Air Quality fields (hardcoded/randomized)
-	binary.BigEndian.PutUint16(buf[7:], uint16(400+rand.Intn(100))) // CO2
-	buf[9] = byte(50 + rand.Intn(50))                              // VOC
-	buf[10] = byte(5 + rand.Intn(10))                              // NOX
+	binary.BigEndian.PutUint16(buf[3:], uint16(int16(t.Temperature/0.005)))
+	binary.BigEndian.PutUint16(buf[5:], uint16(t.Humidity/0.0025))
+	binary.BigEndian.PutUint16(buf[7:], uint16(t.Pressure-50000))
+	binary.BigEndian.PutUint16(buf[9:], uint16(60+rand.Intn(20)))   // PM2.5, 0.1 µg/m³
+	binary.BigEndian.PutUint16(buf[11:], uint16(600+rand.Intn(40))) // CO2, ppm
+	buf[13] = byte(40 + rand.Intn(10))                              // VOC index / 2
+	buf[14] = 1                                                     // NOX index / 2
+	buf[15] = byte(150 + rand.Intn(5))                              // Luminosity, logarithmic
+	buf[17] = byte(t.Sequence)
 
 	return buf
 }
@@ -110,18 +109,19 @@ func (t *MockTag) GenerateFormat5() []byte {
 	pres := uint16(t.Pressure - 50000)
 	binary.BigEndian.PutUint16(buf[7:], pres)
 
-	// Acceleration (Randomish)
-	binary.BigEndian.PutUint16(buf[9:], uint16(rand.Intn(1000)))  // X
-	binary.BigEndian.PutUint16(buf[11:], uint16(rand.Intn(1000))) // Y
-	binary.BigEndian.PutUint16(buf[13:], uint16(rand.Intn(1000))) // Z
+	// Acceleration in mg: lying nearly flat
+	for i, g := range []int{60, -40, 1010} {
+		binary.BigEndian.PutUint16(buf[9+2*i:], uint16(int16(g+rand.Intn(20)-10)))
+	}
 
-	// Power
-	volts := uint16(t.Voltage) & 0b11111111111
-	txPower := uint16(0b00100)
-	binary.BigEndian.PutUint16(buf[15:], (volts<<5)|txPower)
+	// Power: battery above 1.6 V in the upper 11 bits, transmit power +4 dBm in the rest
+	binary.BigEndian.PutUint16(buf[15:], uint16(t.Voltage-1600)<<5|22)
 
 	// Movement
-	buf[17] = byte(rand.Intn(255))
+	if rand.Intn(50) == 0 {
+		t.Movements++
+	}
+	buf[17] = t.Movements
 
 	// Sequence
 	binary.BigEndian.PutUint16(buf[18:], t.Sequence)
@@ -138,8 +138,6 @@ func (t *MockTag) GenerateFormat5() []byte {
 func MockScan(onAdv func(ble.Advertisement)) {
 	log.Println("Starting Mock BLE Scanner")
 	ticker := time.NewTicker(2 * time.Second) // Slower update for easier reading
-	// Seed random
-	rand.Seed(time.Now().UnixNano())
 
 	tags := []*MockTag{
 		{

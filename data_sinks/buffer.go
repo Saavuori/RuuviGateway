@@ -152,9 +152,12 @@ func (bw *BufferedWriter) BufferSize() int {
 // Stop shuts down the retry goroutine.
 func (bw *BufferedWriter) Stop() {
 	close(bw.stopCh)
-	
+
 	buffersMu.Lock()
-	delete(activeBuffers, bw.sinkName)
+	// When the sink was restarted, its replacement may already be registered
+	if activeBuffers[bw.sinkName] == bw {
+		delete(activeBuffers, bw.sinkName)
+	}
 	buffersMu.Unlock()
 }
 

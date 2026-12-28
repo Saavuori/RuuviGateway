@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -72,43 +73,87 @@ type Config struct {
 	Prometheus         *Prometheus         `yaml:"prometheus,omitempty" json:"prometheus,omitempty"`
 	MQTTPublisher      *MQTTPublisher      `yaml:"mqtt_publisher,omitempty" json:"mqtt_publisher,omitempty"`
 	TagNames           map[string]string   `yaml:"tag_names,omitempty" json:"tag_names,omitempty"`
-	EnabledTags        []string            `yaml:"enabled_tags,omitempty" json:"enabled_tags,omitempty"`
-	Logging            Logging             `yaml:"logging" json:"logging"`
-	Debug              bool                `yaml:"debug" json:"debug"`
+	// TagFilter is "all" or "selected"; when empty the mode is derived from EnabledTags.
+	TagFilter   string   `yaml:"tag_filter,omitempty" json:"tag_filter,omitempty"`
+	EnabledTags []string `yaml:"enabled_tags,omitempty" json:"enabled_tags,omitempty"`
+	Logging     Logging  `yaml:"logging" json:"logging"`
+	Debug       bool     `yaml:"debug" json:"debug"`
+}
+
+const (
+	TagFilterAll      = "all"
+	TagFilterSelected = "selected"
+)
+
+// ForwardsAllTags tells whether every tag is forwarded to the sinks, or only
+// the ones in EnabledTags. Configs written before tag_filter existed have no
+// mode, and there an empty list has always meant "all".
+func (c Config) ForwardsAllTags() bool {
+	switch c.TagFilter {
+	case TagFilterAll:
+		return true
+	case TagFilterSelected:
+		return false
+	default:
+		return len(c.EnabledTags) == 0
+	}
+}
+
+// Validate rejects values that would stop the gateway from starting again.
+func (c Config) Validate() error {
+	if !slices.Contains([]string{"", "structured", "json", "simple"}, c.Logging.Type) {
+		return fmt.Errorf("unknown logging type %q", c.Logging.Type)
+	}
+	if !slices.Contains([]string{"", "trace", "debug", "info", "warn", "error", "fatal", "panic"}, c.Logging.Level) {
+		return fmt.Errorf("unknown logging level %q", c.Logging.Level)
+	}
+	if !slices.Contains([]string{"", TagFilterAll, TagFilterSelected}, c.TagFilter) {
+		return fmt.Errorf("unknown tag_filter %q", c.TagFilter)
+	}
+	if c.HciIndex < 0 {
+		return errors.New("hci_index can't be negative")
+	}
+	if c.HTTPListener != nil && (c.HTTPListener.Port < 0 || c.HTTPListener.Port > 65535) {
+		return errors.New("http_listener port must be between 1 and 65535")
+	}
+	if c.Prometheus != nil && (c.Prometheus.Port < 0 || c.Prometheus.Port > 65535) {
+		return errors.New("prometheus port must be between 1 and 65535")
+	}
+	return nil
 }
 
 type GatewayPolling struct {
-	Enabled     *bool    `yaml:"enabled,omitempty"`
-	GatewayUrl  string   `yaml:"gateway_url"`
-	BearerToken string   `yaml:"bearer_token"`
-	Interval    Duration `yaml:"interval"`
+	Enabled     *bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	GatewayUrl  string   `yaml:"gateway_url" json:"gateway_url"`
+	BearerToken string   `yaml:"bearer_token" json:"bearer_token"`
+	Interval    Duration `yaml:"interval" json:"interval"`
 }
 
 type MQTTListener struct {
-	Enabled           *bool  `yaml:"enabled,omitempty"`
-	BrokerUrl         string `yaml:"broker_url"`
-	BrokerAddress     string `yaml:"broker_address"`
-	BrokerPort        int    `yaml:"broker_port"`
-	ClientID          string `yaml:"client_id"`
-	Username          string `yaml:"username"`
-	Password          string `yaml:"password"`
-	TopicPrefix       string `yaml:"topic_prefix"`
-	LWTTopic          string `yaml:"lwt_topic"`
-	LWTOnlinePayload  string `yaml:"lwt_online_payload"`
-	LWTOfflinePayload string `yaml:"lwt_offline_payload"`
+	Enabled           *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	BrokerUrl         string `yaml:"broker_url" json:"broker_url"`
+	BrokerAddress     string `yaml:"broker_address" json:"broker_address"`
+	BrokerPort        int    `yaml:"broker_port" json:"broker_port"`
+	ClientID          string `yaml:"client_id" json:"client_id"`
+	Username          string `yaml:"username" json:"username"`
+	Password          string `yaml:"password" json:"password"`
+	TopicPrefix       string `yaml:"topic_prefix" json:"topic_prefix"`
+	LWTTopic          string `yaml:"lwt_topic" json:"lwt_topic"`
+	LWTOnlinePayload  string `yaml:"lwt_online_payload" json:"lwt_online_payload"`
+	LWTOfflinePayload string `yaml:"lwt_offline_payload" json:"lwt_offline_payload"`
 }
 
 type HTTPListener struct {
-	Enabled *bool `yaml:"enabled,omitempty"`
-	Port    int   `yaml:"port"`
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Port    int   `yaml:"port" json:"port"`
 }
 
 type Processing struct {
-	ExtendedValues    *bool    `yaml:"extended_values,omitempty"`
-	FilterMode        string   `yaml:"filter_mode"`
-	FilterList        []string `yaml:"filter_list"`
-	DisableFormats    []string `yaml:"disable_formats"`
-	IncludeUnofficial bool     `yaml:"include_unofficial"`
+	ExtendedValues    *bool    `yaml:"extended_values,omitempty" json:"extended_values,omitempty"`
+	FilterMode        string   `yaml:"filter_mode" json:"filter_mode"`
+	FilterList        []string `yaml:"filter_list" json:"filter_list"`
+	DisableFormats    []string `yaml:"disable_formats" json:"disable_formats"`
+	IncludeUnofficial bool     `yaml:"include_unofficial" json:"include_unofficial"`
 }
 
 type BufferConfig struct {
@@ -140,9 +185,9 @@ type InfluxDB3Publisher struct {
 }
 
 type Prometheus struct {
-	Enabled                 *bool  `yaml:"enabled,omitempty"`
-	Port                    int    `yaml:"port"`
-	MeasurementMetricPrefix string `yaml:"measurement_metric_prefix"`
+	Enabled                 *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Port                    int    `yaml:"port" json:"port"`
+	MeasurementMetricPrefix string `yaml:"measurement_metric_prefix" json:"measurement_metric_prefix"`
 }
 
 type MQTTPublisher struct {

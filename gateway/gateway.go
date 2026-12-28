@@ -18,18 +18,16 @@ func Run(config config.Config, configPath string) {
 	sinkManager := NewSinkManager()
 	sinkManager.Update(config)
 
+	// Take tag names and the tag filter into use before anything is received
+	server.ApplyTagConfig(config)
+
 	// Start Management Web UI (passing the sink manager callback)
 	server.Start(config, configPath, sinkManager.Update)
-
-	// Initialize enabled tags state for live updating (no restart required)
-	server.InitEnabledTags(config.EnabledTags)
 
 	gwMac := config.GwMac
 	if gwMac == "" {
 		gwMac = "00:00:00:00:00:00"
 	}
-
-
 
 	advHandler := func(adv ble.Advertisement) {
 		data := adv.ManufacturerData()
@@ -56,7 +54,7 @@ func Run(config config.Config, configPath string) {
 					measurement.Rssi = i64(int64(adv.RSSI()))
 
 					// Name priority: Config > Advertisement > Default
-					if name, ok := config.TagNames[measurement.Mac]; ok {
+					if name := server.TagName(measurement.Mac); name != "" {
 						measurement.Name = &name
 					} else if adv.LocalName() != "" {
 						n := adv.LocalName()

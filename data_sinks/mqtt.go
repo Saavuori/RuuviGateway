@@ -33,7 +33,7 @@ func normalizeBrokerURL(url string) string {
 	return url
 }
 
-func MQTT(conf config.MQTTPublisher, tagNames map[string]string) chan<- parser.Measurement {
+func MQTT(conf config.MQTTPublisher) chan<- parser.Measurement {
 	server := normalizeBrokerURL(conf.BrokerUrl)
 	log.WithFields(log.Fields{
 		"target":           server,
@@ -52,6 +52,7 @@ func MQTT(conf config.MQTTPublisher, tagNames map[string]string) chan<- parser.M
 	opts.SetUsername(conf.Username)
 	opts.SetPassword(conf.Password)
 	opts.SetKeepAlive(10 * time.Second)
+	opts.SetConnectTimeout(5 * time.Second) // Saving the config in the Web UI waits for this
 	opts.SetAutoReconnect(true)
 	opts.SetMaxReconnectInterval(10 * time.Second)
 	if conf.LWTTopic != "" {
@@ -77,16 +78,6 @@ func MQTT(conf config.MQTTPublisher, tagNames map[string]string) chan<- parser.M
 		client.Publish(conf.LWTTopic, 0, true, payload)
 	}
 
-	// Helper to get tag name from config
-	getTagName := func(mac string) string {
-		if tagNames != nil {
-			if name, ok := tagNames[strings.ToUpper(mac)]; ok && name != "" {
-				return name
-			}
-		}
-		return ""
-	}
-
 	limiter := limiter.New(time.Duration(conf.MinimumInterval))
 	measurements := make(chan parser.Measurement, 1024)
 	go func() {
@@ -94,10 +85,6 @@ func MQTT(conf config.MQTTPublisher, tagNames map[string]string) chan<- parser.M
 			if !limiter.Check(measurement) {
 				log.WithField("mac", measurement.Mac).Trace("Skipping MQTT publish due to interval limit")
 				continue
-			}
-			// Add tag name to measurement if configured
-			if name := getTagName(measurement.Mac); name != "" {
-				measurement.Name = &name
 			}
 			data, err := json.Marshal(measurement)
 			if err != nil {
@@ -152,6 +139,9 @@ func MQTT(conf config.MQTTPublisher, tagNames map[string]string) chan<- parser.M
 				}
 			}
 		}
+		// Otherwise this client keeps reconnecting and fights its replacement
+		// over the same client ID
+		client.Disconnect(250)
 	}()
 	return measurements
 }

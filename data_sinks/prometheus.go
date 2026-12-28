@@ -2,13 +2,16 @@ package data_sinks
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"runtime"
+	"sync"
 
 	"github.com/Saavuori/RuuviGateway/common/version"
 	"github.com/Saavuori/RuuviGateway/config"
 	"github.com/Saavuori/RuuviGateway/parser"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	log "github.com/sirupsen/logrus"
 )
@@ -48,7 +51,7 @@ var metrics struct {
 	rtcOnBoot             *prometheus.GaugeVec
 }
 
-func initMetrics(measurementMetricPrefix string) {
+func initMetrics(registry *prometheus.Registry, measurementMetricPrefix string) {
 	bridgeMetricPrefix := "ruuvibridge_"
 	tagLabels := []string{"name", "mac", "data_format"}
 
@@ -169,38 +172,38 @@ func initMetrics(measurementMetricPrefix string) {
 		Help: "RTC was running at boot (1/0)",
 	}, tagLabels)
 
-	prometheus.MustRegister(metrics.info)
-	prometheus.MustRegister(metrics.measurements)
+	registry.MustRegister(metrics.info)
+	registry.MustRegister(metrics.measurements)
 
-	prometheus.MustRegister(metrics.temperature)
-	prometheus.MustRegister(metrics.humidity)
-	prometheus.MustRegister(metrics.pressure)
-	prometheus.MustRegister(metrics.batteryVoltage)
-	prometheus.MustRegister(metrics.txPower)
-	prometheus.MustRegister(metrics.rssi)
-	prometheus.MustRegister(metrics.movementCounter)
-	prometheus.MustRegister(metrics.measurementSequenceNumber)
+	registry.MustRegister(metrics.temperature)
+	registry.MustRegister(metrics.humidity)
+	registry.MustRegister(metrics.pressure)
+	registry.MustRegister(metrics.batteryVoltage)
+	registry.MustRegister(metrics.txPower)
+	registry.MustRegister(metrics.rssi)
+	registry.MustRegister(metrics.movementCounter)
+	registry.MustRegister(metrics.measurementSequenceNumber)
 
-	prometheus.MustRegister(metrics.accelerationTotal)
+	registry.MustRegister(metrics.accelerationTotal)
 
 	// Register new E1 metrics
-	prometheus.MustRegister(metrics.pm1p0)
-	prometheus.MustRegister(metrics.pm2p5)
-	prometheus.MustRegister(metrics.pm4p0)
-	prometheus.MustRegister(metrics.pm10p0)
-	prometheus.MustRegister(metrics.co2)
-	prometheus.MustRegister(metrics.voc)
-	prometheus.MustRegister(metrics.nox)
-	prometheus.MustRegister(metrics.luminosity)
-	prometheus.MustRegister(metrics.soundInstant)
-	prometheus.MustRegister(metrics.soundAverage)
-	prometheus.MustRegister(metrics.soundPeak)
-	prometheus.MustRegister(metrics.airQualityIndex)
+	registry.MustRegister(metrics.pm1p0)
+	registry.MustRegister(metrics.pm2p5)
+	registry.MustRegister(metrics.pm4p0)
+	registry.MustRegister(metrics.pm10p0)
+	registry.MustRegister(metrics.co2)
+	registry.MustRegister(metrics.voc)
+	registry.MustRegister(metrics.nox)
+	registry.MustRegister(metrics.luminosity)
+	registry.MustRegister(metrics.soundInstant)
+	registry.MustRegister(metrics.soundAverage)
+	registry.MustRegister(metrics.soundPeak)
+	registry.MustRegister(metrics.airQualityIndex)
 
 	// Register diagnostics
-	prometheus.MustRegister(metrics.calibrationInProgress)
-	prometheus.MustRegister(metrics.buttonPressedOnBoot)
-	prometheus.MustRegister(metrics.rtcOnBoot)
+	registry.MustRegister(metrics.calibrationInProgress)
+	registry.MustRegister(metrics.buttonPressedOnBoot)
+	registry.MustRegister(metrics.rtcOnBoot)
 
 	metrics.info.Set(1)
 }
@@ -264,6 +267,11 @@ func recordMetrics(m parser.Measurement) {
 	safeSetB(metrics.rtcOnBoot, m.RtcOnBoot)
 }
 
+var (
+	prometheusServer *http.Server
+	prometheusMu     sync.RWMutex // Guards metrics and prometheusServer across reloads
+)
+
 func Prometheus(conf config.Prometheus) chan<- parser.Measurement {
 	port := conf.Port
 	if port == 0 {
@@ -275,14 +283,39 @@ func Prometheus(conf config.Prometheus) chan<- parser.Measurement {
 	if conf.MeasurementMetricPrefix != "" {
 		measurementMetricPrefix = fmt.Sprintf("%s_", conf.MeasurementMetricPrefix)
 	}
-	initMetrics(measurementMetricPrefix)
+
+	// The sink can be started again when the config changes, so each instance
+	// has its own registry: registering twice in the default one panics.
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	server := &http.Server{
+		Addr:    fmt.Sprintf(":%d", port),
+		Handler: promhttp.HandlerFor(registry, promhttp.HandlerOpts{}),
+	}
+
+	prometheusMu.Lock()
+	if prometheusServer != nil {
+		prometheusServer.Close() // Free the port before listening on it again
+	}
+	prometheusServer = server
+	initMetrics(registry, measurementMetricPrefix)
+	prometheusMu.Unlock()
+
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		log.WithError(err).WithField("port", port).Error("Failed to start prometheus sink")
+	} else {
+		go server.Serve(listener)
+	}
+
 	go func() {
 		for measurement := range measurements {
+			prometheusMu.RLock()
 			recordMetrics(measurement)
+			prometheusMu.RUnlock()
 		}
+		server.Close()
 	}()
-
-	go http.ListenAndServe(fmt.Sprintf(":%d", port), promhttp.Handler())
 
 	return measurements
 }

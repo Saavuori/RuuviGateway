@@ -2,7 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased] - 2026-02-24
+## [Unreleased]
+
+### Added
+- **New Web UI**: all tags on a shared temperature scale, a page for each tag with every reading, 24-hour charts and CSV export, search and sorting, units, automatic light/dark theme, silent tag and low battery notices
+- Forms for all sink settings, including Prometheus, retry buffers, extra labels and MQTT availability, and for the gateway settings that needed editing `config.yml`
+- `GET /api/history`: the last 24 hours of each tag, one reading a minute, kept in memory
+- `tag_filter` setting (`all` or `selected`) and `POST /api/tags/filter`. Existing configurations work as before
+- `started_at` and `restart_required` in `GET /api/status`
+
+### Changed
+- All dependencies updated: Go modules, npm packages, GitHub Actions, and the Go 1.27 and Node 26 build images
+- Tag names take effect in the sinks without a restart
+- Saving the configuration restarts only the sinks whose settings changed, so the others keep their retry buffers
+- `POST /api/config` rejects settings that would keep the gateway from starting
+- `POST /api/tags/enable`: turning a tag off while all are forwarded keeps the others on, and turning the last one off forwards none instead of all
+- The font is bundled instead of being downloaded from Google during the build
+- CI runs the linter
+
+### Fixed
+- Saving any setting while Prometheus was enabled crashed the gateway
+- Changed MQTT settings left the old connection open, competing with the new one for the same client ID
+- The Web UI showed Prometheus as off when it was on, and all tags as off when all were forwarded
+- The demo tags sent impossible air quality, pressure and battery values
+
+## 2026-02-24
 
 ### Removed
 - **Matter Bridge** support completely removed from the project

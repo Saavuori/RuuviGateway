@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -56,24 +56,21 @@ jobs:
         working-directory: web
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # Matches the frontend-builder stage in the Dockerfile. Bump both together.
       - name: Set up Node
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: web/package-lock.json
 
       - name: Install dependencies
         run: npm ci
 
-      # No lint step: `npm run lint` currently reports 11 pre-existing errors on
-      # master (react-hooks/set-state-in-effect and friends) that have nothing to
-      # do with dependency updates. Gating on them would make every Dependabot PR
-      # permanently red, which is worse than the no-CI state this replaced.
-      # Reinstate this step once those are cleaned up.
+      - name: Lint
+        run: npm run lint
 
       # next.config.ts sets `output: 'export'`, so this is what produces the
       # web/out directory the Go binary embeds.

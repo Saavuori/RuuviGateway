@@ -1,5 +1,5 @@
 # Stage 1: Build the frontend
-FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:26-alpine AS frontend-builder
 WORKDIR /app/web
 COPY web/package*.json ./
 RUN npm ci
@@ -9,10 +9,8 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
 # Stage 2: Build the backend and embed frontend
-# Must be >= the `go` directive in go.mod. Raised to 1.25 with the x/crypto
-# security bump: golang.org/x/crypto v0.52.0 declares `go 1.25.0`, so 1.23 can
-# no longer build this module.
-FROM golang:1.26-alpine AS backend-builder
+# Must be >= the `go` directive in go.mod.
+FROM golang:1.27-alpine AS backend-builder
 ARG VERSION="V0.1.0"
 WORKDIR /app
 
