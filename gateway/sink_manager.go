@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"reflect"
 	"sync"
 	"time"
 
@@ -10,52 +11,76 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+type activeSink struct {
+	conf any
+	ch   chan<- parser.Measurement
+}
+
 // SinkManager manages the active data sinks and allows dynamic reloading
 type SinkManager struct {
 	mu    sync.RWMutex
-	sinks []chan<- parser.Measurement
+	sinks map[string]activeSink
 }
 
 // NewSinkManager initializes a new SinkManager
 func NewSinkManager() *SinkManager {
-	return &SinkManager{
-		sinks: make([]chan<- parser.Measurement, 0),
-	}
+	return &SinkManager{sinks: make(map[string]activeSink)}
 }
 
-// Update rebuilds the active sinks based on the provided configuration.
-// It closes existing sinks (terminating their respective routines) and starts new ones.
-func (sm *SinkManager) Update(config config.Config) {
+// Update brings the active sinks in line with the provided configuration. Only
+// sinks whose own configuration changed are restarted, so that the others keep
+// their connection and the measurements waiting in their retry buffer.
+func (sm *SinkManager) Update(conf config.Config) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
-	// Close old sinks to terminate their goroutines
-	for _, sink := range sm.sinks {
-		close(sink)
+	if c := conf.MQTTPublisher; c != nil && isEnabled(c.Enabled) {
+		sm.start("mqtt", *c, func() chan<- parser.Measurement { return data_sinks.MQTT(*c) })
+	} else {
+		sm.stop("mqtt")
+	}
+	if c := conf.InfluxDBPublisher; c != nil && isEnabled(c.Enabled) {
+		sm.start("influxdb", *c, func() chan<- parser.Measurement { return data_sinks.InfluxDB(*c) })
+	} else {
+		sm.stop("influxdb")
+	}
+	if c := conf.InfluxDB3Publisher; c != nil && isEnabled(c.Enabled) {
+		sm.start("influxdb3", *c, func() chan<- parser.Measurement { return data_sinks.InfluxDB3(*c) })
+	} else {
+		sm.stop("influxdb3")
+	}
+	if c := conf.Prometheus; c != nil && isEnabled(c.Enabled) {
+		sm.start("prometheus", *c, func() chan<- parser.Measurement { return data_sinks.Prometheus(*c) })
+	} else {
+		sm.stop("prometheus")
 	}
 
-	var newSinks []chan<- parser.Measurement
-
-	if config.MQTTPublisher != nil && (config.MQTTPublisher.Enabled == nil || *config.MQTTPublisher.Enabled) {
-		newSinks = append(newSinks, data_sinks.MQTT(*config.MQTTPublisher, config.TagNames))
-	}
-	if config.InfluxDBPublisher != nil && (config.InfluxDBPublisher.Enabled == nil || *config.InfluxDBPublisher.Enabled) {
-		newSinks = append(newSinks, data_sinks.InfluxDB(*config.InfluxDBPublisher))
-	}
-	if config.InfluxDB3Publisher != nil && (config.InfluxDB3Publisher.Enabled == nil || *config.InfluxDB3Publisher.Enabled) {
-		newSinks = append(newSinks, data_sinks.InfluxDB3(*config.InfluxDB3Publisher))
-	}
-	if config.Prometheus != nil && (config.Prometheus.Enabled == nil || *config.Prometheus.Enabled) {
-		newSinks = append(newSinks, data_sinks.Prometheus(*config.Prometheus))
-	}
-
-	if len(newSinks) == 0 {
+	if len(sm.sinks) == 0 {
 		log.Warn("No sinks configured. Configure via Web UI.")
 	} else {
-		log.Infof("Successfully reloaded %d data sinks", len(newSinks))
+		log.Infof("%d data sinks active", len(sm.sinks))
 	}
+}
 
-	sm.sinks = newSinks
+// A sink section without an explicit "enabled" counts as enabled
+func isEnabled(enabled *bool) bool {
+	return enabled == nil || *enabled
+}
+
+func (sm *SinkManager) start(name string, conf any, create func() chan<- parser.Measurement) {
+	if current, ok := sm.sinks[name]; ok && reflect.DeepEqual(current.conf, conf) {
+		return
+	}
+	sm.stop(name)
+	sm.sinks[name] = activeSink{conf: conf, ch: create()}
+}
+
+// stop closes the channel of the sink, which terminates its goroutine
+func (sm *SinkManager) stop(name string) {
+	if sink, ok := sm.sinks[name]; ok {
+		close(sink.ch)
+		delete(sm.sinks, name)
+	}
 }
 
 // Push sends a measurement to all currently active sinks
@@ -65,7 +90,7 @@ func (sm *SinkManager) Push(measurement parser.Measurement) {
 
 	for _, sink := range sm.sinks {
 		select {
-		case sink <- measurement:
+		case sink.ch <- measurement:
 		case <-time.After(100 * time.Millisecond):
 			log.Warn("Sink channel full, measurement dropped")
 		}

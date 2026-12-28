@@ -6,7 +6,7 @@ It provides a modern Web UI, direct InfluxDB support, MQTT publishing with Home 
 
 ### Features
 
-- **Modern Web UI**: View real-time tag data (Temperature, Humidity, Pressure, Voltage, RSSI, Movement). Manage tag names, enable/disable sinks, and configure the gateway — all from the browser.
+- **Web UI**: See every tag on one temperature scale, open a tag for all its readings and charts of the last 24 hours, and export them as CSV. Name tags, choose which ones are forwarded, and set up all sinks and the gateway itself from the browser. Works on phones, in light and dark, with °C/°F/K and hPa/mmHg/inHg.
 - **Ruuvi Air Support**: Full support for Ruuvi Air (Format E1) and Format 6 tags, including PM2.5, CO2, VOC, NOX, and Illuminance.
 - **Multiple Data Sinks**:
   - **MQTT**: Publish to Home Assistant or other brokers, with automatic [Home Assistant MQTT Discovery](https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery).
@@ -65,6 +65,10 @@ Once running, the Web UI is available at:
 
 You can configure the port in `config.yml` under `http_listener`.
 
+The charts show the last 24 hours, one reading a minute, kept in memory. They start over when the gateway restarts; use a data sink for long-term storage.
+
+The Web UI has no login, and it can show and change the passwords of your sinks. Keep its port inside your own network.
+
 ### Requirements
 
 - Linux-based OS (Raspberry Pi OS is perfect)
@@ -75,7 +79,7 @@ You can configure the port in `config.yml` under `http_listener`.
 
 Check [config.sample.yml](./config.sample.yml) for all available options.
 The configuration supports:
-- **Tag Filtering**: Use `enabled_tags` to control which tags are forwarded to data sinks (manageable via the Web UI).
+- **Tag Filtering**: Use `tag_filter` (`all` or `selected`) and `enabled_tags` to control which tags are forwarded to data sinks (manageable via the Web UI).
 - **Tag Naming**: Assign human-readable names to MAC addresses (via config or the Web UI).
 - **Advanced Sinks**: Fine-tune intervals and thresholds for MQTT, InfluxDB, and Prometheus.
 - **Logging**: Configurable format (`structured`, `json`, `simple`) and level (`trace` through `panic`).

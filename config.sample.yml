@@ -10,6 +10,12 @@ hci_index: 0
 # Enable mock scanner (generates fake RuuviTag data) - useful for testing on non-Linux systems
 use_mock: true
 
+# Which tags are forwarded to the data sinks: "all", or "selected" for only the ones in enabled_tags.
+# If left out, an empty enabled_tags list means all. Both can be changed in the Web UI.
+# tag_filter: selected
+# enabled_tags:
+#   - AA:BB:CC:DD:EE:FF
+
 # HTTP Configuration (Management UI)
 http_listener:
   enabled: true

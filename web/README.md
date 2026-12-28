@@ -1,36 +1,31 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Web UI
 
-## Getting Started
+A single static page, built with Next.js and embedded into the gateway binary.
 
-First, run the development server:
+## Development
+
+The dev server passes API calls on to a running gateway. The gateway's demo mode
+(`use_mock: true`) works without Bluetooth:
 
 ```bash
+# In the repository root
+mkdir -p web/out && touch web/out/index.html   # go:embed needs the directory
+cp config.sample.yml config.dev.yml
+go run ./cmd/ruuvigateway -config config.dev.yml
+
+# In web/
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open http://localhost:3000. To use another gateway, set `GATEWAY_URL`, for example
+`GATEWAY_URL=http://192.168.1.10:8080 npm run dev`.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+`npm run build` writes the static export to `web/out`. `npm run lint` checks the code.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Where things are
 
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- `src/lib/gateway.tsx` polls the gateway and carries out changes
+- `src/lib/metrics.ts` lists the readings with their units
+- `src/lib/outputs.ts` describes the data sinks; their forms are generated from it
+- `src/components/` has one `…View` for each page
